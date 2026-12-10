@@ -23,6 +23,8 @@ Wide sends all ringing through the sweep. Bypass sends 25% around it. Resonator 
 
 New projects start with Crossing Pulse and zero blend. Older saved Clean and Octave Doubler settings keep their sound and show five dim logos until you turn setup K1. The setup belongs to the track and pattern. Keep the project’s .xy and .oxy files together.
 
+**SDK 1.42 collection build.** The Open-XY 0.0.8 collection for OP-XY OS 1.2.1 includes Trine as `m3probe`. A fresh build reproduced the baseline firmware digest. For a standalone build, use this repository’s documented SDK requirements. [Collection build and verification](https://github.com/erhenius/OP-XY-Mic-Trigger/blob/c6eddfa88a5ca1095d13f3c20a773ff55aa68e36/docs/BUILDING.md#sdk-142-collection-build)
+
 ## Build firmware
 
 You need Git, Python 3.11 or newer, the Open-XY Blackfin toolchain, and an exact stock OP-XY OS 1.2.1 `os.ldr` copied from your own device. Follow the stock OS extraction steps in the [Open-XY build guide][build]. Keep the image outside the repository. Its SHA-256 is `60358afdaa9b58ed40411602f6d5d4e1e3e02553ff2da7e25038e71dd002b52f`.
