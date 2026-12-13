@@ -3,7 +3,7 @@
   "name": "Trine",
   "id": "m3probe",
   "mode": "combined",
-  "sdkCommit": "ca122f4062f08f13a3023904620a4c35ff9b4a45",
+  "sdkCommit": "a87ae1662429d27744a6ec8d82a89a70ff5445ff",
   "machine": "m3probe",
   "layout": {
     "effect": 11,
@@ -18,28 +18,8 @@
   ],
   "patches": [
     {
-      "path": "integration/morph-trine-sdk.patch",
-      "sha256": "ebfb176d7e8acea7706e5c8cc78e511d590dac8b0040ff7906ffe695de0907c0"
-    },
-    {
-      "path": "integration/trine-display-pages.patch",
-      "sha256": "1492c085d4c4cfa0c49120c12b358c05f9cceef23801a31a5412dc004e50bf67"
-    },
-    {
-      "path": "integration/trine-step-locks.patch",
-      "sha256": "652cfc3357dd5ddd1e9a41cd9ddb7f4b7e82ec2023a232eefa2a0e8ae777474c"
-    },
-    {
-      "path": "integration/target-runtime.patch",
-      "sha256": "602f048bc12f9ed026dbc94294455381a68b0ab0ed096d6a226bab9ff99de536"
-    },
-    {
-      "path": "integration/filter-track-insert.patch",
-      "sha256": "40a0da1aced89ccccd213021a02db9f648c66fb00292cafe1c261fe08ce9388e"
-    },
-    {
-      "path": "integration/trine-drum-insert.patch",
-      "sha256": "570afdcfde7309b09f6925acfc4940f297def51eecf5ac98909c2efbfa13e36c"
+      "path": "integration/sdk-1.45/instrument-filters.patch",
+      "sha256": "4ecfadd7795e7391eae9b26d4e3d673386f91b8e8b872988acd2d531b46139b7"
     }
   ],
   "repository": "https://github.com/erhenius/OP-XY-TRINE"

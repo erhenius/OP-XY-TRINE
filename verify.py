@@ -17,7 +17,7 @@ from tooling import adapters, machines, native
 from tooling.firmware import decode_branch
 from tooling.formats import ldr, mapped_offset, require, sha
 
-layout = machines.read_layout(here/'probe-layout.json', build=True)
+layout = machines.read_layout(here/'probe-layout.json')
 entries = machines.read_collection(extra=[here/'m3probe'])
 profile, items, definitions = native.configuration(entries, layout=layout)
 native.check_sources(items)
@@ -74,7 +74,7 @@ with tempfile.TemporaryDirectory() as tmp:
     unit = adapters.generate_registration(tmp, items[0]).read_text()
     carrier = adapters.generate_fx_object(tmp, items[0]).read_text()
     require('sdk_register_effect(&record)' in unit and '&TrackInsert::construct' in unit and
-            'kInstrumentFilterPage = 3' in unit and 'return 0x7fffffff;' in carrier and
+            'kInstrumentFilterPage = 3' in unit and 'return opxy::platform::send_fade::dry(self, 0x7fffffff);' in carrier and
             items[0].dry_parameter is None and items[0].dry_level == 0x7fffffff,
             'Missing stereo track insert or unity dry level')
     require('"trine"' in unit and 'm3_resonator::perform' in unit and

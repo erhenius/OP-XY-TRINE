@@ -1,0 +1,1825 @@
+diff --git a/sdk/platform/opxy-1.2.1/drum_send.cpp b/sdk/platform/opxy-1.2.1/drum_send.cpp
+index f45b38394cefcdc86a9dc4eb5d56d44b525f77cd..05196fa268c34b908f4d518a6a58ec3673286eb3 100644
+--- a/sdk/platform/opxy-1.2.1/drum_send.cpp
++++ b/sdk/platform/opxy-1.2.1/drum_send.cpp
+@@ -109,7 +109,13 @@ void sdk_drum_send_voice(const unsigned char* voice, u32 track) {
+ // 8d510ea8: stock has just scaled the sum of `track` in place by the track's
+ // gain (8d510e60..8d510e98); `gain` is where its ramp ended (R0), `step` its
+ // step per frame (R2).
++#ifdef SEPTET_PAGE
++extern "C" void septet_sum(u32) __asm__("septet_sum");
++#endif
+ void sdk_drum_send_gain(u32 track, i32 gain, i32 step) {
++#ifdef SEPTET_PAGE
++    septet_sum(track);
++#endif
+     drum_send_track_gain(sdk_drum_send_state, follow, own, raw, track, gain, step);
+ }
+ 
+diff --git a/sdk/platform/opxy-1.2.1/filter_track_insert.hpp b/sdk/platform/opxy-1.2.1/filter_track_insert.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9a0596156e1b3abaad97baf62373772aadcb4b0
+--- /dev/null
++++ b/sdk/platform/opxy-1.2.1/filter_track_insert.hpp
+@@ -0,0 +1,46 @@
++// OS 1.2.1 constructs a track insert in its 480-byte FX slot. The drum
++// mixer calls slots 6 and 3 even when a picker selection is just a preview.
++#pragma once
++#include <opxy/effect.hpp>
++
++namespace opxy { namespace platform {
++template<class Processor>
++struct FilterTrackInsert {
++    using Object = FilterTrackInsert<Processor>;
++    using Process = void (*)(Object*, i32*, const i32*, i32, i32);
++    struct Methods {
++        Object* (*release)(Object*);
++        Object* (*destroy)(Object*);
++        Process mono;
++        Process stereo;
++        void (*send)(Object*, i32*, i32*, const i32*);
++        void (*reset)(Object*, u32);
++        int (*interlaced)(Object*);
++        i32 (*dry)(Object*, const i32*);
++    };
++    const Methods* methods;
++    Processor processor;
++
++    static Object* release(Object* self) { return self; }
++    static void mono(Object*, i32*, const i32*, i32, i32) {}
++    static void stereo(Object* self, i32* block, const i32* record, i32 key, i32) {
++        self->processor.stereo(block, record, key);
++    }
++    static void send(Object*, i32*, i32*, const i32*) {}
++    static void reset(Object* self, u32 slot) { self->processor.reset(slot); }
++    static int interlaced(Object*) { return 1; }
++    static i32 dry(Object*, const i32*) { return 0x7fffffff; }
++    static Object* construct(void* storage) {
++        static_assert(sizeof(Object) <= 480, "Track insert exceeds the stock FX slot");
++        static_assert(sizeof(Methods) == 8 * sizeof(void*), "Track insert ABI mismatch");
++        static_assert(__builtin_offsetof(Methods, stereo) == 3 * sizeof(void*), "Stereo slot");
++        static_assert(__builtin_offsetof(Methods, interlaced) == 6 * sizeof(void*), "Interlaced slot");
++        static const Methods table = {release, release, mono, stereo, send, reset, interlaced, dry};
++        if (!storage) return nullptr;
++        auto self = static_cast<Object*>(storage);
++        self->methods = &table;
++        self->processor.reset(8);  // No track assigned until the stock reset.
++        return self;
++    }
++};
++}}
+diff --git a/sdk/platform/opxy-1.2.1/m3_probe.cpp.in b/sdk/platform/opxy-1.2.1/m3_probe.cpp.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..799a03c4394cdf0f3f9bf9e22968a62328396e71
+--- /dev/null
++++ b/sdk/platform/opxy-1.2.1/m3_probe.cpp.in
+@@ -0,0 +1,193 @@
++// OS 1.2.1 instrument resonator. The stock filter registrar populates
++// the per-voice factory table and its name map, independently of send FX.
++#include "registration.hpp"
++#include "filter_track_insert.hpp"
++// The FX build carrier has no separate authored source-unit slot.
++#include "resonator.cpp"
++
++using opxy::u32;
++using opxy::i32;
++using opxy::platform::Address;
++using opxy::platform::Record;
++using opxy::platform::at;
++using opxy::platform::stock;
++
++extern "C" {
++extern const char m3probe_fx_id[] __asm__("m3probe_fx_id");
++extern const char m3probe_fx_factory[] __asm__("m3probe_fx_factory");
++extern const char m3probe_fx_parameter_name[] __asm__("m3probe_fx_parameter_name");
++int m3probe_fx_register() __asm__("m3probe_fx_register");
++int m3probe_ready() __asm__("m3probe_ready");
++void m3probe_filter_init(u32, const char*, const char*, const char*, u32)
++    __asm__("m3probe_filter_init");
++}
++
++#include "m3_setup_ui.hpp"
++
++namespace {
++const Address kFilterRecords = 0x08039b2c;
++const u32 kRegisterFilter = 0x8d50673c;
++const u32 kStockSvf = 10;
++const u32 kStockSvfFactory = 0x8d51c058;
++const Address kStockSvfMethods = 0x8405307c;
++const u32 kStockVoiceCount = 128;
++const u32 kStockSlotBytes = 0x90;
++const unsigned kFilterControlOffset = 16;
++const u32 kProbeId = 11;
++const u32 kInstrumentFilterPage = 3;
++const u32 kRecordWords = 12;
++const u32 kNameBytes = 32;
++using m3_resonator::Mode;
++
++using Registrar = void(u32, const char*, const char*, const char*, u32);
++
++const volatile u32* row(u32 id) {
++    return at<const volatile u32>(kFilterRecords) + id * kRecordWords;
++}
++
++unsigned probe_id() { return reinterpret_cast<Address>(m3probe_fx_id); }
++
++bool name_matches(const volatile u32* record, const char* name, u32 size) {
++    const volatile char* field = reinterpret_cast<const volatile char*>(record + 4);
++    for (u32 i = 0; i < kNameBytes; ++i) {
++        if (field[i] != (i < size ? name[i] : 0)) return false;
++    }
++    return true;
++}
++
++bool empty(const volatile u32* record) {
++    for (u32 i = 0; i < kRecordWords; ++i) {
++        if (record[i] != 0) return false;
++    }
++    return true;
++}
++
++struct FilterObject {
++    const void* const* methods;
++    m3_resonator::Voice voice;
++};
++
++static_assert(sizeof(FilterObject) <= kStockSlotBytes, "Resonator exceeds stock filter slot");
++m3_resonator::Coefficients caches[2] = {};
++
++m3_resonator::Coefficients& cache_for(const FilterObject* object) {
++    return caches[static_cast<unsigned>(object->voice.mode)];
++}
++
++m3_resonator::Parameters read_controls(const i32* track) {
++    // The stock SVF consumes these same four M3 track words.
++    const i32* controls = track + kFilterControlOffset;
++    return {{controls[0], controls[1], controls[2], controls[3]}};
++}
++
++m3_resonator::Excitation voices[kStockVoiceCount];
++unsigned voice_slot(const FilterObject* o) {
++    return (reinterpret_cast<Address>(o) - 0x84c6239c) / kStockSlotBytes;
++}
++void audio_block(FilterObject* o, i32* block, const i32* track, i32 key, bool stereo) {
++    const unsigned slot = voice_slot(o);
++    if (slot >= kStockVoiceCount) return;
++    const Address offset = reinterpret_cast<Address>(track) - 0x84eab39c;
++    const unsigned track_number = offset / 0xe8;
++    const unsigned word = track_number < 8 && offset % 0xe8 == 0 ? m3_ui::audio[track_number] : 0;
++    m3_resonator::perform(o->voice, cache_for(o), read_controls(track), block, voices[slot],
++                          m3_resonator::unpack(word), stereo, m3_resonator::played_note(key));
++}
++void mono(FilterObject* o, i32* block, const i32* track, i32 key, i32) { audio_block(o, block, track, key, false); }
++void stereo(FilterObject* o, i32* block, const i32* track, i32 key, i32) { audio_block(o, block, track, key, true); }
++void reset(FilterObject* o, u32) {
++    const unsigned slot = voice_slot(o);
++    if (slot < kStockVoiceCount) voices[slot] = {};
++    m3_resonator::reset(o->voice);
++}
++
++// Retain the stock SVF's untouched entries. Only the voice processing and
++// reset entries use the new state in the same pool slot.
++const void* const kResonatorMethods[10] = {
++    reinterpret_cast<const void*>(0x8d51c0c2), reinterpret_cast<const void*>(0x8d51c0d8),
++    reinterpret_cast<const void*>(&mono), reinterpret_cast<const void*>(&stereo),
++    reinterpret_cast<const void*>(0x8d5006a4), reinterpret_cast<const void*>(&reset),
++    reinterpret_cast<const void*>(0x8d51bc20), reinterpret_cast<const void*>(0x8d500684),
++    nullptr, nullptr
++};
++
++void* resonator_factory(u32 index, u32 track) {
++    if (index >= kStockVoiceCount) return nullptr;
++    auto object = stock<FilterObject*(u32, u32)>(kStockSvfFactory)(index, track);
++    if (object && object->methods == at<const void* const>(kStockSvfMethods)) {
++        object->methods = kResonatorMethods;
++        reset(object, 0);
++    }
++    return object;
++}
++
++struct DrumInsert {
++    m3_resonator::Voice voice;
++    m3_resonator::Excitation excitation;
++    m3_resonator::Coefficients coefficients;
++    u32 track;
++    u32 previous_engine;
++
++    void reset(u32 slot) {
++        m3_resonator::reset(voice);
++        excitation = {};
++        coefficients = {};
++        track = slot;
++        previous_engine = ~u32(0);
++    }
++
++    void stereo(i32* block, const i32* record, i32 key) {
++        if (!block || !record) return;
++        // A live preview may render before the first track reset.
++        if (track >= 8) {
++            const Address offset = reinterpret_cast<Address>(record) - 0x84eab39c;
++            if (offset >= 8 * 0xe8 || offset % 0xe8) return;
++            track = offset / 0xe8;
++        }
++        const u32 engine = at<const volatile u32>(0x11b01d48)[track];
++        if (engine != previous_engine) {
++            if (previous_engine != ~u32(0)) reset(track);
++            previous_engine = engine;
++        }
++        // Stock kit engines 3 and 4 have no per-voice filter. Open-XY
++        // synthesis kits run Trine with each pad's key in drum_voice.cpp.
++        if (engine != 3 && engine != 4) return;
++        m3_resonator::perform(voice, coefficients, read_controls(record), block, excitation,
++                              m3_resonator::unpack(m3_ui::audio[track]), true,
++                              m3_resonator::played_note(key));
++    }
++};
++using TrackInsert = opxy::platform::FilterTrackInsert<DrumInsert>;
++
++const char kFilterName[] = "trine";
++}
++
++int m3probe_ready() {
++    const volatile u32* svf = row(kStockSvf);
++    const volatile u32* probe = row(kProbeId);
++    return probe_id() == kProbeId && svf[0] == kStockSvfFactory &&
++           probe[0] == reinterpret_cast<Address>(resonator_factory) &&
++           probe[1] == reinterpret_cast<Address>(m3probe_fx_parameter_name) &&
++           probe[3] == svf[3] && name_matches(probe, kFilterName, sizeof(kFilterName)-1);
++}
++
++int m3probe_fx_register() {
++    if (probe_id() != kProbeId) return 0;
++    const Record record = {reinterpret_cast<const char*>(&TrackInsert::construct), m3probe_fx_parameter_name, kFilterName,
++                           m3probe_fx_id, at<const char>(kInstrumentFilterPage), 0};
++    return sdk_register_effect(&record) > 0;
++}
++
++void m3probe_filter_init(u32 id, const char* name, const char* factory,
++                         const char* parameters, u32 page) {
++    const auto register_filter = stock<Registrar>(kRegisterFilter);
++    // Reproduce the final stock registration (Dynamic) with its original ABI.
++    register_filter(id, name, factory, parameters, page);
++    const volatile u32* svf = row(kStockSvf);
++    if (probe_id() != kProbeId || svf[0] != kStockSvfFactory ||
++        !name_matches(svf, "svf", 3)) return;
++    if (empty(row(kProbeId))) {
++        register_filter(kProbeId, kFilterName, reinterpret_cast<const char*>(resonator_factory),
++                        m3probe_fx_parameter_name, svf[3]);
++    }
++}
+diff --git a/sdk/platform/opxy-1.2.1/m3_setup_ui.hpp b/sdk/platform/opxy-1.2.1/m3_setup_ui.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2839633ce920e326c18690406603bfb2db3fa99
+--- /dev/null
++++ b/sdk/platform/opxy-1.2.1/m3_setup_ui.hpp
+@@ -0,0 +1,366 @@
++// Included in the generated registration translation unit for this isolated build.
++#include "screen.hpp"
++#include "resonator.hpp"
++#include "sweep_display.hpp"
++namespace m3_ui {
++using namespace opxy;
++using namespace opxy::platform;
++using namespace m3_resonator;
++constexpr u32 tracks = 8, patterns = 16, slots = tracks * patterns;
++constexpr u32 pattern_bytes = 0x53f4, track_bytes = 0x53f44;
++constexpr u32 clipboard = 0x84ffd208, private_message = 128;
++constexpr u32 setup_page = M3_SETUP_PAGE, main_page = M3_MAIN_PAGE;
++constexpr u32 initial_settings = unsigned(Exciter::Pulse);
++struct Settings { u32 word[slots]; };
++Settings saved, pending;
++u32 pending_project, menu_pattern, last_sent[tracks];
++u32 render_page;
++bool sent[tracks];
++u32 copied;
++u32 audio[tracks];
++u32 active() { return word(0x840a0524); }
++u32 pattern_for(u32 t) { return stock<u32(u32)>(0x8d587708)(t); }
++int index_of(u32 project, u32 pointer) {
++    if (!project || pointer < project + 0xd7c) return -1;
++    const u32 offset = pointer - project - 0xd7c;
++    if (offset >= tracks * track_bytes) return -1;
++    const u32 track = offset / track_bytes, within = offset % track_bytes;
++    if (within % pattern_bytes || within >= patterns * pattern_bytes) return -1;
++    return int(track * patterns + within / pattern_bytes);
++}
++bool context(u32 track) {
++    if (track >= tracks || track != byte(kSelectedTrack) || word(0x080238bc) != 2 || word(kScreen) != 0) return false;
++    auto controller = stock<const u32*()>(0x8c0944b0)();
++    return controller && *controller == 0x8400dff8 && stock<u32(u32)>(0x8d5878d4)(track) == 11;
++}
++bool plain() { return !stock<u32(u32)>(0x8d5b7d7c)(14u + byte(kSelectedTrack)) && !shift_held() && !stock<u32()>(0x8d5b7e34)(); }
++void send(u32 track, u32 value) {
++    if (!sent[track] || last_sent[track] != value) {
++        stock<void(u32,i32)>(0x8d4dc84c)(private_message, i32((track << setup_bits) | value));
++        sent[track] = true;
++        last_sent[track] = value;
++    }
++}
++void publish_track(u32 project,u32 track) {
++    const u32 playing = stock<u32(u32)>(0x8d586014)(track);
++    const int slot = index_of(project, playing);
++    if (slot >= 0) send(track, saved.word[slot]);
++}
++void refresh() {
++    const u32 project = active();
++    if (!project || word(0x840a0528)) return;
++    for (u32 t = 0; t < tracks; ++t) publish_track(project,t);
++}
++bool menu(u32 t) {
++    if (menu_pattern && (!context(t) || menu_pattern != pattern_for(t))) menu_pattern = 0;
++    return menu_pattern != 0;
++}
++namespace {
++using namespace opxy::screen;
++void number(char* out, unsigned value, const char* suffix) {
++    if (value >= 10000) *out++ = char('0' + value / 10000);
++    if (value >= 1000) *out++ = char('0' + value / 1000 % 10);
++    if (value >= 100) *out++ = char('0' + value / 100 % 10);
++    if (value >= 10) *out++ = char('0' + value / 10 % 10);
++    *out++ = char('0' + value % 10);
++    do { *out++ = *suffix; } while (*suffix++);
++}
++void interval(char* out, int value) {
++    if (value > 0) *out++ = '+';
++    if (value < 0) *out++ = '-';
++    number(out, unsigned(value < 0 ? -value : value), "");
++}
++void write_text(Leaf* node, const char* value) {
++    if (node) opxy::screen::set_text(node,value);
++}
++
++struct Renderer {
++    struct Object {
++        Base base;
++        u32 shown;
++        Leaf *first, *second, *routing, *placement;
++        PathNode* icons[5];
++        PathNode* blend;
++        u16 shades[19];
++        u16 padding;
++    };
++    static void init(Object* o) {
++        clear(o);
++        o->shown = ~0u;
++        if (!o->base.svg) return;
++        o->first = text_node(find(&o->base,"first"));
++        o->second = text_node(find(&o->base,"second"));
++        o->routing = text_node(find(&o->base,"routing"));
++        o->placement = text_node(find(&o->base,"placement"));
++        o->blend = path_node(find(&o->base,"blend"));
++        char id[] = "icon0";
++        for (u32 i = 0; i < 5; ++i) {
++            id[4] = char('0' + i);
++            o->icons[i] = path_node(find(&o->base,id));
++        }
++        for (u32 i = 0; i < 19; ++i) {
++            char name[10] = "shade";
++            number(name + 5,i,"");
++            auto donor = path_node(find(&o->base,name));
++            if (donor) o->shades[i] = donor->fill;
++        }
++    }
++    static void shade(PathNode* p, u16 id) {
++        if (p && id && p->fill != id) {
++            set_fill(p,id);
++            invalidate(p);
++        }
++    }
++    static void frame(Object* o, i32) {
++        if (render_page != setup_page || !o->base.svg) return;
++        const int slot = index_of(active(),menu_pattern);
++        if (slot < 0) return;
++        const u32 value = saved.word[slot];
++        if (o->shown != value) {
++            const Setup s = unpack(value);
++            char first[5], second[5];
++            interval(first,s.interval1);
++            interval(second,s.interval2);
++            write_text(o->first,first);
++            write_text(o->second,second);
++            write_text(o->routing,s.mode == Mode::Wide ? "Wide" : "Bypass");
++            write_text(o->placement,s.whole ? "Whole" : "Resonator");
++            for (u32 i = 0; i < 5; ++i)
++                shade(o->icons[i],o->shades[unsigned(s.exciter) == i + unsigned(Exciter::Pulse)]);
++            shade(o->blend,o->shades[2 + (s.blend * 16 + 50) / 100]);
++            o->shown = value;
++        }
++        draw(&o->base);
++    }
++};
++
++struct MainRenderer {
++    struct Object {
++        Base base;
++        PathNode *response, *badge;
++        Leaf *q, *duration, *type;
++        u32 shown;
++        i32 current[4];
++    };
++    static void init(Object* o) {
++        clear(o);
++        if (!o->base.svg) return;
++        o->response = path_node(find(&o->base,"sweep_curve"));
++        o->badge = path_node(find(&o->base,"badge"));
++        o->q = text_node(find(&o->base,"q"));
++        o->duration = text_node(find(&o->base,"duration"));
++        o->type = text_node(find(&o->base,"type"));
++        if (o->q) anchor_middle(o->q);
++    }
++    static void position(Leaf* node, i32 x, i32 y) {
++        const u32 at[] = {6,7};
++        const i32 values[] = {x * 1024,y * 1024};
++        if (node) set_words(node,at,values);
++    }
++    static void update_curve(Object* o) {
++        PathNode* curve = o->response;
++        if (!curve) return;
++        const Vector& v = curve->commands;
++        constexpr u32 points = m3_display::curve_points;
++        if (!ordered(v) || (v.begin & 3) || v.end - v.begin != sizeof(Command) * (points + 3)) return;
++        auto* commands = reinterpret_cast<Command*>(v.begin);
++        if (commands[0].type != 1 || commands[points + 2].type != 5) return;
++        for (u32 i = 1; i <= points + 1; ++i)
++            if (commands[i].type != 2) return;
++        i32 y[points];
++        m3_display::sweep_pixels(o->current[0],o->current[1],o->current[2],y);
++        for (u32 i = 0; i < points; ++i) commands[i + 1].y = y[i] * 1024;
++        invalidate(curve);
++
++        // Anchor at the resonant frequency, interpolating on the same polygon.
++        const u32 f = m3_display::interpolate(m3_display::frequency_table,m3_display::normalized(o->current[0]),6);
++        u32 i = 0;
++        while (i + 2 < points && m3_display::plot_frequency[i+1] < f) ++i;
++        const u32 lo = m3_display::plot_frequency[i], hi = m3_display::plot_frequency[i+1];
++        const i32 mix = f <= lo ? 0 : i32((f-lo)*256u/(hi-lo));
++        const i32 left = commands[i+1].x / 1024, right = commands[i+2].x / 1024;
++        const i32 x = bounded(left + (right-left)*mix/256,51,429);
++        const i32 top = bounded(y[i] + (y[i+1]-y[i])*mix/256 + 3,62,139);
++        if (o->badge) position(&o->badge->leaf,x,top);
++        position(o->q,x,top+20);
++    }
++    static void frame(Object* o, i32) {
++        if (render_page != main_page || !o->base.svg) return;
++        const u32 t = platform::byte(platform::kSelectedTrack);
++        u32 changed = o->shown ? 0 : 15;
++        for (u32 i = 0; i < 4; ++i) {
++            const i32 value = stock<i32(u32,u32,u32,u32)>(0x8d5ac9dc)(0x86bd027c,t,16+i,1);
++            if (value != o->current[i]) changed |= 1u << i;
++            o->current[i] = value;
++        }
++        if (changed & 7) update_curve(o);
++        if (changed & 2) {
++            char value[4];
++            number(value,(m3_display::normalized(o->current[1])*99 + 16383)/32767,"");
++            write_text(o->q,value);
++        }
++        if (changed & 4) {
++            const u32 shape = m3_display::normalized(o->current[2]);
++            write_text(o->type,shape < 8192 ? "lowpass" : shape < 24576 ? "bandpass" : "highpass");
++        }
++        if (changed & 8) {
++            char value[8];
++            const u32 ms = decay_ms(decay_position(o->current[3]));
++            number(value,ms,"");
++            write_text(o->duration,ms ? value : "Off");
++            position(o->duration,ms >= 1000 ? 424 : 430,169);
++        }
++        o->shown = 1;
++        draw(&o->base);
++    }
++};
++
++}
++}
++OPXY_SCREEN(m3_ui::Renderer, "m3_setup", "m3_setup.svg", 256, 160)
++namespace m3_ui {
++const Record screen_record = {nullptr,nullptr,"trine",reinterpret_cast<const char*>(11),reinterpret_cast<const char*>(setup_page),0};
++const Screen setup_screen = {reinterpret_cast<char*>(&opxy_screen_state),sizeof(opxy_screen_state),
++    reinterpret_cast<const char*>(&opxy_screen_vtable),opxy_screen_asset,
++    reinterpret_cast<char*(*)(char*,u32)>(&opxy_screen_ctor)};
++namespace {
++using namespace opxy::screen;
++MainRenderer::Object main_object;
++const char main_asset[] = "m3_main.svg";
++const VTable<MainRenderer> main_methods = {
++    &destroy<MainRenderer::Object>, &destroy<MainRenderer::Object>,
++    reinterpret_cast<const void*>(0x8d51fcd4), &MainRenderer::frame, &MainRenderer::init,
++    reinterpret_cast<const void*>(0x8c0867f0)
++};
++char* main_construct(char* mem, u32 page) {
++    return reinterpret_cast<char*>(construct(reinterpret_cast<MainRenderer::Object*>(mem),
++                                              page, 256, main_asset, &main_methods));
++}
++const Record main_record = {nullptr,nullptr,"trine",reinterpret_cast<const char*>(11),reinterpret_cast<const char*>(main_page),0};
++const Screen main_screen = {reinterpret_cast<char*>(&main_object),sizeof(main_object),
++    reinterpret_cast<const char*>(&main_methods),main_asset,main_construct};
++}
++
++}
++extern "C" {
++int m3_setup_register() __asm__("m3_setup_register");
++u32 m3_setup_frame(u32) __asm__("m3_setup_frame");
++u32 m3_setup_click(u32,u32,u32) __asm__("m3_setup_click");
++u32 m3_stock_click(u32,u32,u32) __asm__("m3_stock_click");
++int m3_setup_turn(u32,u32,u32) __asm__("m3_setup_turn");
++void m3_receive(u32,u32,i32) __asm__("m3_receive");
++u32 m3_step(u32,u32,u32) __asm__("m3_step");
++u32 m3_step_base(u32,u32,u32) __asm__("m3_step_base");
++u32 m3_stock_step(u32,u32,u32) __asm__("m3_stock_step");
++u32 m3_project() __asm__("m3_project");
++void m3_new() __asm__("m3_new");
++void m3_stock_new() __asm__("m3_stock_new");
++void* m3_copy(void*,const void*,u32) __asm__("m3_copy");
++}
++int m3_setup_register() {
++    const int alt = sdk_register_screen(&m3_ui::screen_record, &m3_ui::setup_screen);
++    const int main = sdk_register_screen(&m3_ui::main_record, &m3_ui::main_screen);
++    return alt && main;
++}
++u32 m3_setup_frame(u32 selected) {
++    using namespace m3_ui;
++    refresh();
++    render_page = 0;
++    const u32 track = opxy::platform::byte(opxy::platform::kSelectedTrack);
++    if (selected != 3 || !context(track) || !plain()) {
++        menu_pattern = 0;
++        return 0;
++    }
++    if (menu(track) && sdk_screen_ready(&screen_record, &setup_screen)) render_page = setup_page;
++    else if (sdk_screen_ready(&main_record, &main_screen)) render_page = main_page;
++    return render_page;
++}
++namespace m3_ui {
++bool change(u32 track, int slot, u32 next) {
++    if (next == saved.word[slot]) return false;
++    saved.word[slot] = next;
++    publish_track(active(),track);
++    stock<void()>(0x8d585ee8)();
++    return true;
++}
++}
++u32 m3_setup_click(u32 track,u32 key,u32 controller) {
++    using namespace m3_ui;
++    if (key >= 11 && key <= 13 && context(track) && plain()
++            && sdk_screen_ready(&screen_record, &setup_screen)) {
++        const u32 pattern = pattern_for(track);
++        const int slot = index_of(active(), pattern);
++        if (slot >= 0 && key == 11) {
++            menu_pattern = menu_pattern == pattern ? 0 : pattern;
++            return 0;
++        }
++        if (slot >= 0 && menu(track)) {
++            change(track,slot,click(saved.word[slot], key - 10));
++            return 0;
++        }
++    }
++    return m3_stock_click(track,key,controller);
++}
++int m3_setup_turn(u32 track,u32 index,u32 event) {
++    using namespace m3_ui;
++    if (index < 16 || index > 19 || !menu(track) || !plain()) return -1;
++    const int slot = index_of(active(), menu_pattern);
++    if (slot < 0 || !event) return 0;
++    return change(track,slot,edit(saved.word[slot], index-16, at<const i32>(event)[1]));
++}
++void m3_receive(u32 base,u32 id,i32 value) {
++    using namespace m3_ui;
++    if (id != private_message) { stock<void(u32,u32,i32)>(0x8d50eb8c)(base,id,value); return; }
++    const u32 t = u32(value) >> setup_bits, settings = u32(value) & setup_mask;
++    if (t < tracks && valid_setup(settings)) audio[t] = settings;
++}
++u32 m3_stock_step(u32 project,u32 track,u32 position) {
++    return stock<u32(u32,u32,u32)>(0x8d5936c0)(project,track,position);
++}
++u32 m3_step(u32 project,u32 track,u32 position) {
++    const u32 result = m3_step_base(project,track,position);
++    if (track < m3_ui::tracks) m3_ui::publish_track(m3_ui::active(),track);
++    return result;
++}
++u32 m3_project() {
++    using namespace m3_ui;
++    const u32 project = stock<u32()>(0x8d584210)();
++    if (project && project == pending_project) saved = pending;
++    else for (u32 i = 0; i < slots; ++i) saved.word[i] = initial_settings;
++    pending_project = menu_pattern = 0;
++    for (u32 t = 0; t < tracks; ++t) sent[t] = false;
++    refresh();
++    return project;
++}
++void m3_new() { m3_ui::pending_project = 0; m3_stock_new(); }
++void* m3_copy(void* dst, const void* src, u32 bytes) {
++    using namespace m3_ui;
++    const u32 to = reinterpret_cast<Address>(dst), from = reinterpret_cast<Address>(src);
++    if (bytes == pattern_bytes) {
++        const u32 project = active();
++        const int a = index_of(project, from), b = index_of(project, to);
++        const u32 setting = a >= 0 ? saved.word[a] : from == clipboard ? copied : initial_settings;
++        if (to == clipboard) copied = setting;
++        if (b >= 0) saved.word[b] = setting;
++    }
++    return stock<void*(void*,const void*,u32)>(0x040201c4)(dst,src,bytes);
++}
++// Companion callbacks execute on the GUI role. Restore is staged until stock
++// publishes the deserialized project buffer.
++extern "C" {
++unsigned m3_saved(unsigned) __asm__("m3_saved");
++void m3_loaded(unsigned, const opxy::u8*, unsigned) __asm__("m3_loaded");
++}
++unsigned m3_saved(unsigned i) { return i < m3_ui::slots ? m3_ui::saved.word[i] : 0; }
++void m3_loaded(unsigned project, const opxy::u8* bytes, unsigned width) {
++    m3_ui::pending_project = project;
++    for (unsigned i = 0; i < m3_ui::slots; ++i) {
++        unsigned word = 0;
++        if (!bytes || !width) word = m3_ui::initial_settings;
++        if (bytes && (width == 2 || width == 4))
++            for (unsigned j = 0; j < width; ++j)
++                word |= unsigned(bytes[i * width + j]) << (8 * j);
++        if (width == 2) word = m3_resonator::migrate_v1(word);
++        m3_ui::pending.word[i] = m3_resonator::valid_setup(word) ? word : 0;
++    }
++}
+diff --git a/sdk/platform/opxy-1.2.1/project_companion.cpp b/sdk/platform/opxy-1.2.1/project_companion.cpp
+index c16fd2df0c90ba603a564bcbed826f19f508daac..2882bc383d88ce0c427ee2c5654a5d66b20ebd17 100644
+--- a/sdk/platform/opxy-1.2.1/project_companion.cpp
++++ b/sdk/platform/opxy-1.2.1/project_companion.cpp
+@@ -69,6 +69,14 @@ extern "C" void sdk_project_players_words() __asm__("sdk_project_players_words")
+ u32 sdk_companion_reserved;
+ // The GUI's frame shows what the last save left to say (players.cpp sdk_player_substitute).
+ extern "C" void sdk_project_notice_frame() __asm__("sdk_project_notice_frame");
++#ifdef M3_RESONATOR
++extern "C" unsigned m3_saved(unsigned) __asm__("m3_saved");
++extern "C" void m3_loaded(unsigned,const opxy::u8*,unsigned) __asm__("m3_loaded");
++#endif
++#ifdef SEPTET_PAGE
++extern "C" unsigned sept_saved(unsigned) __asm__("sept_saved");
++extern "C" void sept_loaded(unsigned,const opxy::u8*,unsigned) __asm__("sept_loaded");
++#endif
+ 
+ namespace {
+ typedef void File;
+@@ -232,11 +240,20 @@ private:
+ 
+ // What the companion's sections besides open-xy.control and open-xy.locks may take: its
+ // envelope, open-xy.master-filter and each machine open-xy.machines lists.
++constexpr u32 kFilterSections = 0
++#ifdef M3_RESONATOR
++    + 768
++#endif
++#ifdef SEPTET_PAGE
++    + 768
++#endif
++    ;
+ u32 locks_budget() {
+     // A save may come before startup has built the machine tables; this builds them first.
+     sdk_machine_tables();
+     const u32 kFixedBytes = 2048, kEntryBytes = 128, kLimit = 64 * 1024;
+     u32 rest = kFixedBytes;
++    rest += kFilterSections;
+     for (const CompanionMachine* m = sdk_companion_machines; m->id; ++m) rest += kEntryBytes;
+     return rest < kLimit ? kLimit - rest : 0;
+ }
+@@ -359,7 +376,7 @@ u32 write_companion(void* project, u32 bytes, u32 crc, bool partable, u32 how) {
+     const bool inline_players = players && (!in_part || (!parted && players <= room));
+     const u32 kept = inline_players ? sdk_project_players_room(in_part ? room - players : all_kept) : 0;
+     const bool unwritten = in_part && !parted && ((how & kSayUnwritten) || !(inline_players && kept == all_kept));
+-    sdk_companion_reserved = locks + (in_part ? kPartsBytes : 0) + (inline_players ? players + kept : 0);
++    sdk_companion_reserved = kFilterSections + locks + (in_part ? kPartsBytes : 0) + (inline_players ? players + kept : 0);
+     File* file = file_open(companion, "wb");
+     if (!file) {
+         sdk_companion_reserved = 0;
+@@ -388,6 +405,38 @@ u32 write_companion(void* project, u32 bytes, u32 crc, bool partable, u32 how) {
+     }
+     w.put(listed ? "\n      },\n" : "},\n");
+     w.put("      \"profile\": \"opxy-1.2.1\",\n      \"version\": 1\n    }");
++#ifdef M3_RESONATOR
++    w.put(",\n    \"open-xy.resonator\": {\"version\":2,\"data\":\"");
++    const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    u32 bits = 0, rem = 0;
++    for (u32 i = 0; i < 128; ++i) {
++        const u32 settings = m3_saved(i);
++        for (u32 byte = 0; byte < 4; ++byte) {
++            bits = (bits << 8) | ((settings >> (8 * byte)) & 255);
++            rem += 8;
++            while (rem >= 6) { rem -= 6; w.byte(alphabet[(bits >> rem) & 63]); }
++        }
++    }
++    w.byte(alphabet[(bits << (6-rem)) & 63]);
++    w.put("=\"}");
++#endif
++#ifdef SEPTET_PAGE
++    {
++    w.put(",\n    \"open-xy.septet\": {\"version\":2,\"data\":\"");
++    const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    u32 bits = 0, rem = 0;
++    for (u32 i = 0; i < 128; ++i) {
++        const u32 settings = sept_saved(i);
++        for (u32 byte = 0; byte < 4; ++byte) {
++            bits = (bits << 8) | ((settings >> (8 * byte)) & 255);
++            rem += 8;
++            while (rem >= 6) { rem -= 6; w.byte(alphabet[(bits >> rem) & 63]); }
++        }
++    }
++    w.byte(alphabet[(bits << (6-rem)) & 63]);
++    w.put("=\"}");
++    }
++#endif
+     if(master_processor::processor_count()) {
+         const auto controls=master_processor::current();
+         u32 count=0;const auto* parameters=master_processor::parameters(count,controls.type ? controls.type : 1);
+@@ -1041,6 +1090,60 @@ bool master_section(Parser& p,bool& valid) {
+ // object with a positive integer version, as any section. Version 1's pool goes byte by
+ // byte to the step locks service's staged pool; locks_ok says it was read whole. A newer
+ // version is ignored.
++#ifdef M3_RESONATOR
++opxy::u8 resonator_data[512];
++u32 resonator_width;
++bool resonator_section(Parser& p, bool& ok) {
++    resonator_width = 0;
++    ok = false;
++    if (p.peek() != '{') return p.skip();
++    u32 version = 0, count = 0;
++    bool have_version = false, data_ok = false;
++    const bool read = p.object([&](const Text& key) {
++        if (key.is("version")) return p.natural(version,have_version);
++        if (!key.is("data")) return p.skip();
++        count = 0; data_ok = false;
++        if (p.peek() != '"') return p.skip();
++        return p.base64([&](u32 byte) {
++            if (count < sizeof(resonator_data)) resonator_data[count] = byte;
++            ++count;
++        }, data_ok);
++    });
++    ok = have_version && version >= 1;
++    if (ok && data_ok) {
++        if (version == 1 && count == 256) resonator_width = 2;
++        if (version == 2 && count == 512) resonator_width = 4;
++    }
++    return read;
++}
++#endif
++#ifdef SEPTET_PAGE
++opxy::u8 septet_data[512];
++u32 septet_width;
++bool septet_section(Parser& p, bool& ok) {
++    septet_width = 0;
++    ok = false;
++    if (p.peek() != '{') return p.skip();
++    u32 version = 0, count = 0;
++    bool have_version = false, data_ok = false;
++    const bool read = p.object([&](const Text& key) {
++        if (key.is("version")) return p.natural(version,have_version);
++        if (!key.is("data")) return p.skip();
++        count = 0; data_ok = false;
++        if (p.peek() != '"') return p.skip();
++        return p.base64([&](u32 byte) {
++            if (count < sizeof(septet_data)) septet_data[count] = byte;
++            ++count;
++        }, data_ok);
++    });
++    ok = have_version && version >= 1;
++    if (ok && data_ok) {
++
++        if (version == 2 && count == 512) septet_width = 4;
++    }
++    return read;
++}
++#endif
+ bool locks_ok;
+ bool locks_section(Parser& p, bool& ok) {
+     ok = locks_ok = false;
+@@ -1199,6 +1302,12 @@ bool read_document(File* file, u32& bytes, u32& crc, bool& applies) {
+         players_ok = false;
+         players_listed = players_parted = false;
+         sdk_project_players_begin();
++#ifdef M3_RESONATOR
++        resonator_width = 0;
++#endif
++#ifdef SEPTET_PAGE
++        septet_width = 0;
++#endif
+         valid = true;
+         invalid_count = 0;
+         clear_maps();
+@@ -1223,6 +1332,20 @@ bool read_document(File* file, u32& bytes, u32& crc, bool& applies) {
+                 if (!note_section(name, ok)) valid = false;
+                 return true;
+             }
++#ifdef M3_RESONATOR
++            if (name.is("open-xy.resonator")) {
++                if (!resonator_section(p,ok)) return false;
++                if (!note_section(name,ok)) valid = false;
++                return true;
++            }
++#endif
++#ifdef SEPTET_PAGE
++            if (name.is("open-xy.septet")) {
++                if (!septet_section(p,ok)) return false;
++                if (!note_section(name,ok)) valid = false;
++                return true;
++            }
++#endif
+             if (name.is("open-xy.locks")) {
+                 if (!locks_section(p, ok)) return false;
+                 if (!note_section(name, ok)) valid = false;
+@@ -1318,6 +1441,14 @@ bool apply_companion(void* project, const char* path) {
+     if (!applies || !measure(path, read_chunk, measured_bytes, measured_crc) || measured_bytes != bytes ||
+         measured_crc != crc)
+         return false;
++#ifdef M3_RESONATOR
++    if (machines_apply && resonator_width)
++        m3_loaded(static_cast<u32>(reinterpret_cast<opxy::platform::Address>(project)), resonator_data, resonator_width);
++#endif
++#ifdef SEPTET_PAGE
++    if (machines_apply && septet_width)
++        sept_loaded(static_cast<u32>(reinterpret_cast<opxy::platform::Address>(project)), septet_data, septet_width);
++#endif
+     if(machines_apply)remap(static_cast<unsigned char*>(project));
+     if(master_applies)master_processor::loaded_state(static_cast<u32>(reinterpret_cast<opxy::platform::Address>(project)),master_state);
+     // Its players in its part: they load only from the part this companion names (its size and
+@@ -1377,6 +1508,12 @@ u32 sdk_project_load(void* project, const char* path) {
+     // A project may load before startup has built the machine tables; stock's deserialize
+     // already asks for this selection's players, so they are built first.
+     sdk_machine_tables();
++#ifdef M3_RESONATOR
++    m3_loaded(0,nullptr,0);
++#endif
++#ifdef SEPTET_PAGE
++    sept_loaded(0,nullptr,0);
++#endif
+     master_processor::clear_pending();
+     sdk_project_locks_begin();
+     sdk_project_players_begin();
+diff --git a/sdk/platform/opxy-1.2.1/screen_hooks.s b/sdk/platform/opxy-1.2.1/screen_hooks.s
+index 8adbb5f080f8a3bddf9f6672ff7df0927b9f5014..9dd1183525c950cbde3647d2b4ce6ecbc70fbfd1 100644
+--- a/sdk/platform/opxy-1.2.1/screen_hooks.s
++++ b/sdk/platform/opxy-1.2.1/screen_hooks.s
+@@ -57,3 +57,25 @@ sdk_fx_value:
+     UNLINK;
+     RTS;
+ .size sdk_fx_value, .-sdk_fx_value
++/* Replay the eight displaced bytes of each stock function entry. */
++.section .text
++.align 2
++.global m3_stock_click
++.type m3_stock_click, STT_FUNC
++m3_stock_click:
++    LINK 8;
++    [--SP] = (R7:4, P5:5);
++    SP += -16;
++    P0.H = 0x8c0b; P0.L = 0x2a74;
++    JUMP (P0);
++.size m3_stock_click, .-m3_stock_click
++
++.global m3_stock_new
++.type m3_stock_new, STT_FUNC
++m3_stock_new:
++    LINK 21552;
++    [--SP] = (R7:4, P5:3);
++    SP += -20;
++    P0.H = 0x8d58; P0.L = 0x811c;
++    JUMP (P0);
++.size m3_stock_new, .-m3_stock_new
+diff --git a/sdk/platform/opxy-1.2.1/screen_order.cpp.in b/sdk/platform/opxy-1.2.1/screen_order.cpp.in
+index 6cd2e80358d5d70fd083872f89260bfb3b29099f..0ea2e2bbe316e0b277d760a1940b7d22e6d0c3a7 100644
+--- a/sdk/platform/opxy-1.2.1/screen_order.cpp.in
++++ b/sdk/platform/opxy-1.2.1/screen_order.cpp.in
+@@ -5,6 +5,12 @@
+ #include "stock.hpp"
+ 
+ extern "C" {
++#ifdef M3_RESONATOR
++opxy::u32 m3_setup_frame(opxy::u32) __asm__("m3_setup_frame");
++#endif
++#ifdef SEPTET_PAGE
++opxy::u32 sept_setup_frame(opxy::u32) __asm__("sept_setup_frame");
++#endif
+ opxy::u32 sdk_screen_activation(opxy::u32, opxy::u32) __asm__("sdk_screen_activation");
+ opxy::u32 (*sdk_screen_substitute)(opxy::u32) __asm__("sdk_screen_substitute");
+ int sdk_screen_owned(opxy::u32) __asm__("sdk_screen_owned");
+@@ -24,7 +30,19 @@ opxy::u32 sdk_screen_next(opxy::platform::ScreenCursor* cursor, opxy::u32 select
+ @INPUT_FRAME_CALL@    const bool first = cursor->page == 0;
+     // Once a frame, at its first slot: the sends' effect controls 5..8.
+     if (first) sdk_send_refresh();
+-    const opxy::u32 substitute = first && sdk_screen_substitute ? sdk_screen_substitute(selected) : 0;
++    opxy::u32 substitute = first && sdk_screen_substitute ? sdk_screen_substitute(selected) : 0;
++#ifdef M3_RESONATOR
++    if (first) {
++        const auto page = m3_setup_frame(substitute ? 0u : selected);
++        if (!substitute) substitute = page;
++    }
++#endif
++#ifdef SEPTET_PAGE
++    if (first) {
++        const auto page = sept_setup_frame(substitute ? 0u : selected);
++        if (!substitute) substitute = page;
++    }
++#endif
+     const opxy::u32 more = order.advance(*cursor, selected, substitute, sdk_screen_owned, sdk_sample_screen);
+     if (first) activation.select(order.to ? order.to : order.promoted);
+     return more;
+diff --git a/sdk/platform/opxy-1.2.1/septet.cpp.in b/sdk/platform/opxy-1.2.1/septet.cpp.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4167fce328fa529b50994929bfb59f00506854c
+--- /dev/null
++++ b/sdk/platform/opxy-1.2.1/septet.cpp.in
+@@ -0,0 +1,143 @@
++// OS 1.2.1 track-sum EQ. The stock filter registrar populates
++// the per-voice factory table and its name map, independently of send FX.
++#include "registration.hpp"
++#include "filter_track_insert.hpp"
++// The FX build carrier has no separate authored source-unit slot.
++#include "eq.hpp"
++
++using opxy::u32;
++using opxy::i32;
++using opxy::platform::Address;
++using opxy::platform::Record;
++using opxy::platform::at;
++using opxy::platform::stock;
++
++extern "C" {
++extern const char septet_fx_factory[] __asm__("septet_fx_factory");
++extern const char septet_fx_parameter_name[] __asm__("septet_fx_parameter_name");
++int septet_fx_register() __asm__("septet_fx_register");
++int septet_ready() __asm__("septet_ready");
++void septet_filter_init(u32, const char*, const char*, const char*, u32)
++    __asm__("septet_filter_init");
++}
++
++static constexpr u32 kSeptetFilter = @SEPTET_FILTER@;
++#include "septet_ui.hpp"
++
++namespace {
++const Address kFilterRecords = 0x08039b2c;
++const u32 kRegisterFilter = 0x8d50673c;
++const u32 kStockSvf = 10;
++const u32 kStockSvfFactory = 0x8d51c058;
++const Address kStockSvfMethods = 0x8405307c;
++const u32 kStockVoiceCount = 128;
++const u32 kStockSlotBytes = 0x90;
++const unsigned kFilterControlOffset = 16;
++const u32 kInstrumentFilterPage = 3;
++const u32 kRecordWords = 12;
++const u32 kNameBytes = 32;
++
++
++using Registrar = void(u32, const char*, const char*, const char*, u32);
++
++const volatile u32* row(u32 id) {
++    return at<const volatile u32>(kFilterRecords) + id * kRecordWords;
++}
++
++bool name_matches(const volatile u32* record, const char* name, u32 size) {
++    const volatile char* field = reinterpret_cast<const volatile char*>(record + 4);
++    for (u32 i = 0; i < kNameBytes; ++i) {
++        if (field[i] != (i < size ? name[i] : 0)) return false;
++    }
++    return true;
++}
++
++bool empty(const volatile u32* record) {
++    for (u32 i = 0; i < kRecordWords; ++i) {
++        if (record[i] != 0) return false;
++    }
++    return true;
++}
++
++struct FilterObject { const void* const* methods; };
++using namespace septet_eq;
++Bank track_bank[8];
++void mono(FilterObject*, i32*, const i32*, i32, i32) {}
++void stereo(FilterObject*, i32*, const i32*, i32, i32) {}
++void reset(FilterObject*, u32) {}
++const void* const kPassThroughMethods[10] = {
++    reinterpret_cast<const void*>(0x8d51c0c2), reinterpret_cast<const void*>(0x8d51c0d8),
++    reinterpret_cast<const void*>(&mono), reinterpret_cast<const void*>(&stereo),
++    reinterpret_cast<const void*>(0x8d5006a4), reinterpret_cast<const void*>(&reset),
++    reinterpret_cast<const void*>(0x8d51bc20), reinterpret_cast<const void*>(0x8d500684),
++    nullptr, nullptr
++};
++
++void* septet_factory(u32 index, u32 track) {
++    if (index >= kStockVoiceCount) return nullptr;
++    auto object = stock<FilterObject*(u32, u32)>(kStockSvfFactory)(index, track);
++    if (object && object->methods == at<const void* const>(kStockSvfMethods)) {
++        object->methods = kPassThroughMethods;
++        reset(object, 0);
++    }
++    return object;
++}
++
++// Septet's mixer hook already equalizes this track's stereo sum.
++struct DrumInsert {
++    void reset(u32) {}
++    void stereo(i32*, const i32*, i32) {}
++};
++using TrackInsert = opxy::platform::FilterTrackInsert<DrumInsert>;
++
++const char kFilterName[] = "septet";
++}
++
++int septet_ready() {
++    const volatile u32* svf = row(kStockSvf);
++    const volatile u32* probe = row(kSeptetFilter);
++    return svf[0] == kStockSvfFactory &&
++           probe[0] == reinterpret_cast<Address>(septet_factory) &&
++           probe[1] == reinterpret_cast<Address>(septet_fx_parameter_name) &&
++           probe[3] == svf[3] && name_matches(probe, kFilterName, sizeof(kFilterName)-1);
++}
++
++int septet_fx_register() {
++    const Record record = {reinterpret_cast<const char*>(&TrackInsert::construct), septet_fx_parameter_name, kFilterName,
++                           at<const char>(kSeptetFilter), at<const char>(kInstrumentFilterPage), 0};
++    return sdk_register_effect(&record) > 0;
++}
++
++void septet_filter_init(u32 id, const char* name, const char* factory,
++                         const char* parameters, u32 page) {
++    const auto register_filter = stock<Registrar>(kRegisterFilter);
++    // Reproduce the final stock registration (Dynamic) with its original ABI.
++
++#ifdef M3_RESONATOR
++    extern void install_trine(u32,const char*,const char*,const char*,u32) __asm__("m3probe_filter_init");
++    install_trine(id,name,factory,parameters,page);
++#else
++    register_filter(id,name,factory,parameters,page);
++#endif
++
++    const volatile u32* svf = row(kStockSvf);
++    if (svf[0] != kStockSvfFactory ||
++        !name_matches(svf, "svf", 3)) return;
++    if (empty(row(kSeptetFilter))) {
++        register_filter(kSeptetFilter, kFilterName, reinterpret_cast<const char*>(septet_factory),
++                        septet_fx_parameter_name, svf[3]);
++    }
++}
++
++extern "C" void septet_sum(u32) __asm__("septet_sum");
++void septet_sum(u32 track) {
++    if(track>=8)return;
++    auto& bank=track_bank[track];
++    if(!at<const volatile unsigned char>(0x11b01dc8)[track] ||
++       at<const volatile u32>(0x84042700)[track]!=kSeptetFilter){
++        if(bank.started)bank={};
++        return;
++    }
++    const auto words=at<const i32>(0x84eab39c+0xe8*track)+kFilterControlOffset;
++    septet_eq::process(bank,septet_eq::controls(words,sept_ui::audio[track]),at<i32>(0x11903600),64);
++}
+diff --git a/sdk/platform/opxy-1.2.1/septet_sum_hook.s b/sdk/platform/opxy-1.2.1/septet_sum_hook.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..34d4c9d39328676cfe24cca4bece4c864afb4a7c
+--- /dev/null
++++ b/sdk/platform/opxy-1.2.1/septet_sum_hook.s
+@@ -0,0 +1,15 @@
++/* Same reviewed mixer boundary as sdk_drum_send_gain_hook, stock OS 1.2.1. */
++.include "sdk/platform/opxy-1.2.1/hook.inc"
++.section .text
++.align 2
++.global septet_sum_hook
++.type septet_sum_hook, STT_FUNC
++septet_sum_hook:
++    HOOK_SAVE
++    P0 = [FP];
++    R0 = [P0 + 8];
++    CALL septet_sum;
++    HOOK_RESTORE
++    P2.H = 0x1190; P2.L = 0x3600;
++    RTS;
++.size septet_sum_hook, .-septet_sum_hook
+diff --git a/sdk/platform/opxy-1.2.1/septet_ui.hpp b/sdk/platform/opxy-1.2.1/septet_ui.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..84fdb7b796795320aa6b5796c3592de7c7dbcce8
+--- /dev/null
++++ b/sdk/platform/opxy-1.2.1/septet_ui.hpp
+@@ -0,0 +1,375 @@
++// Included in the generated registration translation unit for this isolated build.
++#include "screen.hpp"
++#include "settings.hpp"
++#include "graph_paths.hpp"
++namespace sept_ui {
++using namespace opxy;
++using namespace opxy::platform;
++using namespace septet_eq;
++constexpr u32 tracks = 8, patterns = 16, slots = tracks * patterns;
++constexpr u32 pattern_bytes = 0x53f4, track_bytes = 0x53f44;
++constexpr u32 clipboard = 0x84ffd208, private_message = 128;
++constexpr u32 gui_project = 0x86bd027c;
++constexpr u32 main_page = SEPTET_PAGE;
++constexpr u32 initial_settings = 0;
++struct Settings { u32 word[slots]; };
++Settings saved, pending;
++u32 pending_project, menu_pattern, last_sent[tracks];
++u32 render_page;
++bool sent[tracks];
++u32 copied;
++u32 audio[tracks];
++u32 active() { return word(0x840a0524); }
++u32 pattern_for(u32 t) { return stock<u32(u32)>(0x8d587708)(t); }
++int index_of(u32 project, u32 pointer) {
++    if (!project || pointer < project + 0xd7c) return -1;
++    const u32 offset = pointer - project - 0xd7c;
++    if (offset >= tracks * track_bytes) return -1;
++    const u32 track = offset / track_bytes, within = offset % track_bytes;
++    if (within % pattern_bytes || within >= patterns * pattern_bytes) return -1;
++    return int(track * patterns + within / pattern_bytes);
++}
++bool context(u32 track) {
++    if (track >= tracks || track != byte(kSelectedTrack) || word(0x080238bc) != 2 || word(kScreen) != 0) return false;
++    auto controller = stock<const u32*()>(0x8c0944b0)();
++    return controller && *controller == 0x8400dff8 && stock<u32(u32)>(0x8d5878d4)(track) == kSeptetFilter;
++}
++bool plain() { return !stock<u32(u32)>(0x8d5b7d7c)(14u + byte(kSelectedTrack)) && !shift_held() && !stock<u32()>(0x8d5b7e34)(); }
++void send(u32 track, u32 value) {
++    if (!sent[track] || last_sent[track] != value) {
++        stock<void(u32,i32)>(0x8d4dc84c)(private_message, i32(0x80000000u | (track << setup_bits) | value));
++        sent[track] = true;
++        last_sent[track] = value;
++    }
++}
++void publish_track(u32 project,u32 track) {
++    const u32 playing = stock<u32(u32)>(0x8d586014)(track);
++    const int slot = index_of(project, playing);
++    if (slot >= 0) send(track, saved.word[slot]);
++}
++void refresh() {
++    const u32 project = active();
++    if (!project || word(0x840a0528)) return;
++    for (u32 t = 0; t < tracks; ++t) publish_track(project,t);
++}
++bool menu(u32 t) {
++    if (menu_pattern && (!context(t) || menu_pattern != pattern_for(t))) menu_pattern = 0;
++    return menu_pattern != 0;
++}
++namespace {
++using namespace opxy::screen;
++using namespace septet_graph;
++struct Renderer {
++    struct Path {
++        PathNode* node;
++        u32 begin;
++
++        Command* commands(unsigned count) const {
++            if (!node) return nullptr;
++            const auto& v=node->commands;
++            if (!ordered(v) || (v.begin&3) || v.end-v.begin!=count*sizeof(Command)) return nullptr;
++            return reinterpret_cast<Command*>(v.begin);
++        }
++        void bind(PathNode* leaf,unsigned count) {
++            node=leaf;
++            const auto* data=commands(count);
++            if (data && valid_polygon(data,count)) begin=node->commands.begin;
++        }
++        void paint(const int* y,unsigned count,int inset) const {
++            if (!begin || node->commands.begin!=begin) return;
++            auto* data=commands(count);
++            if (!data) return;
++            if (count==ribbon_commands) write_ribbon(data,y,inset);
++            else write_contour(data,y,inset);
++            invalidate(node);
++        }
++    };
++    struct Object {
++        Base base;
++        Path curve,area,secondary;
++        PathNode *dot[7],*icon[9],*handle,*sweep_dot;
++        u16 palette[12], dot_stroke[2];
++        septet_eq::Controls last;
++        u32 bank,initialized;
++    };
++    static PathNode* node(Object* o,const char* name){return path_node(find(&o->base,name));}
++    static PathNode* indexed(Object* o,const char* prefix,unsigned n) {
++        char id[12];char* p=id;
++        while(*prefix)*p++=*prefix++;
++        if(n>=10)*p++='1';
++        *p++=char('0'+n%10);*p=0;
++        return node(o,id);
++    }
++    static void init(Object* o) {
++        clear(o); if(!o->base.svg)return;
++        o->curve.bind(node(o,"curve"),ribbon_commands);
++        o->area.bind(node(o,"fillcurve"),contour_commands);
++        o->secondary.bind(node(o,"secondary"),ribbon_commands);
++        o->sweep_dot=node(o,"sweep_dot");
++        o->handle=node(o,"handle");
++        for(unsigned i=0;i<7;++i)o->dot[i]=indexed(o,"dot",i);
++        for(unsigned i=0;i<9;++i)o->icon[i]=indexed(o,"icon",i);
++        for(unsigned i=0;i<12;++i){
++            auto p=indexed(o,"shade",i);
++            if(!p)continue;
++            o->palette[i]=p->fill;
++            if(i>=10)o->dot_stroke[i-10]=palette_ids(p,o->base.svg)>>16;
++        }
++    }
++    static void move(PathNode* p,int x,int y){
++        const u32 indices[]={6,7};const i32 pose[]={x*1024,y*1024};
++        if(p)set_words(&p->leaf,indices,pose);
++    }
++    static void shade(PathNode* p,u16 color){
++        if(p && color && p->fill!=color){set_fill(p,color);invalidate(p);}
++    }
++    static void place_mode(Object* o,Mode mode,int shift) {
++        const unsigned a=3+2*unsigned(mode);
++        move(o->icon[mode],47+shift,197);
++        move(o->icon[a],168+shift,197);
++        move(o->icon[a+1],449+shift,197);
++    }
++    static void frame(Object* o,i32) {
++        if(!render_page || !o->base.svg)return;
++        u32 t=byte(kSelectedTrack);
++        const u32 pattern=pattern_for(t);
++        const int slot=index_of(active(),pattern);
++        if(slot<0)return;
++        const bool upper=menu_pattern==pattern;
++        i32 words[4];
++        for(unsigned i=0;i<4;++i)
++            words[i]=stock<i32(u32,u32,u32,u32)>(0x8d5ac9dc)(gui_project,t,16+i,1);
++        const auto p=controls(words,saved.word[slot]);
++        const bool first=!o->initialized;
++        const bool mode_changed=first || p.mode!=o->last.mode;
++        const bool sweep_changed=first || p.sweep!=o->last.sweep;
++        bool plot_changed=mode_changed || sweep_q12(p.sweep)!=sweep_q12(o->last.sweep);
++        const bool bank_changed=first || o->bank!=unsigned(upper);
++        for(unsigned i=0;i<7;++i){
++            const bool gain_changed=first || p.gain[i]!=o->last.gain[i];
++            if(gain_changed){
++                plot_changed=true;
++                move(o->dot[i],px[dot_index[i]],69-4*p.gain[i]);
++            }
++            if(gain_changed || bank_changed){
++                const unsigned dim=(i>=3)!=upper;
++                const u32 fill=o->palette[p.gain[i]==0 ? 9 : 10+dim];
++                const u32 stroke=o->dot_stroke[dim];
++                if(fill && stroke) paint(o->dot[i],fill | (stroke<<16),true);
++            }
++        }
++        if(plot_changed){
++            int side[points],middle[points];
++            plot(p,side,middle);
++            const bool mid_primary=p.mode==MidSide && p.sweep<16384;
++            const int* primary=mid_primary ? middle : side;
++            o->curve.paint(primary,ribbon_commands,1);
++            o->area.paint(primary,contour_commands,1);
++            if(p.mode==MidSide)
++                o->secondary.paint(mid_primary ? side : middle,ribbon_commands,0);
++        }
++        if(mode_changed){
++            if(p.mode!=o->last.mode) place_mode(o,o->last.mode,-550);
++            place_mode(o,p.mode,0);
++            move(o->secondary.node,p.mode==MidSide ? 0 : -480,0);
++        }
++        if(mode_changed || sweep_changed){
++            const unsigned a=3+2*unsigned(p.mode),light=(p.sweep+2048)>>12;
++            shade(o->icon[a],o->palette[8-light]);
++            shade(o->icon[a+1],o->palette[light]);
++            move(o->handle,190+(235*p.sweep+16384)/32768,197);
++        }
++        if(bank_changed){
++            move(o->sweep_dot,upper ? -480 : 22,197);
++            shade(o->handle,o->palette[upper ? 11 : 10]);
++            o->bank=upper;
++        }
++        o->initialized=1;
++        o->last=p;
++        draw(&o->base);
++    }
++};
++}
++}
++OPXY_SCREEN(sept_ui::Renderer,"septet","septet.svg",256,244)
++namespace sept_ui {
++const Record screen_record={nullptr,nullptr,"septet",reinterpret_cast<const char*>(kSeptetFilter),reinterpret_cast<const char*>(SEPTET_PAGE),0};
++const Screen main_screen={reinterpret_cast<char*>(&opxy_screen_state),sizeof(opxy_screen_state),
++    reinterpret_cast<const char*>(&opxy_screen_vtable),opxy_screen_asset,
++    reinterpret_cast<char*(*)(char*,u32)>(&opxy_screen_ctor)};
++}
++extern "C" {
++int sept_setup_register() __asm__("sept_setup_register");
++u32 sept_setup_frame(u32) __asm__("sept_setup_frame");
++u32 sept_setup_click(u32,u32,u32) __asm__("sept_setup_click");
++u32 m3_stock_click(u32,u32,u32) __asm__("m3_stock_click");
++int sept_setup_turn(u32,u32,u32) __asm__("sept_setup_turn");
++void sept_receive(u32,u32,i32) __asm__("sept_receive");
++u32 sept_step(u32,u32,u32) __asm__("sept_step");
++u32 sept_step_base(u32,u32,u32) __asm__("sept_step_base");
++u32 sept_stock_step(u32,u32,u32) __asm__("sept_stock_step");
++u32 sept_project() __asm__("sept_project");
++void sept_new() __asm__("sept_new");
++void m3_stock_new() __asm__("m3_stock_new");
++void* sept_copy(void*,const void*,u32) __asm__("sept_copy");
++}
++#ifdef M3_RESONATOR
++extern "C" {
++u32 tr_click(u32,u32,u32) __asm__("m3_setup_click");
++void tr_receive(u32,u32,i32) __asm__("m3_receive");
++u32 tr_step(u32,u32,u32) __asm__("m3_step");
++u32 tr_project() __asm__("m3_project");
++void tr_new() __asm__("m3_new");
++void* tr_copy(void*,const void*,u32) __asm__("m3_copy");
++}
++#endif
++int sept_setup_register() {
++    return sdk_register_screen(&sept_ui::screen_record,&sept_ui::main_screen);
++}
++u32 sept_setup_frame(u32 selected) {
++    using namespace sept_ui;
++    render_page = 0;
++    const u32 track = opxy::platform::byte(opxy::platform::kSelectedTrack);
++    if (selected != 3 || !context(track) || !plain()) {
++        menu_pattern = 0;
++        return 0;
++    }
++    publish_track(active(),track);
++    menu(track);
++    if (sdk_screen_ready(&screen_record, &main_screen)) render_page = main_page;
++    return render_page;
++}
++namespace sept_ui {
++bool change(u32 track, int slot, u32 next) {
++    if (next == saved.word[slot]) return false;
++    saved.word[slot] = next;
++    publish_track(active(),track);
++    stock<void()>(0x8d585ee8)();
++    return true;
++}
++}
++u32 sept_setup_click(u32 track,u32 key,u32 controller) {
++    using namespace sept_ui;
++    if (key >= 11 && key <= 13 && context(track) && plain()
++            && sdk_screen_ready(&screen_record, &main_screen)) {
++        const u32 pattern = pattern_for(track);
++        const int slot = index_of(active(), pattern);
++        if (slot >= 0 && key == 11) {
++            menu_pattern = menu_pattern == pattern ? 0 : pattern;
++            return 0;
++        }
++        if (slot >= 0 && key == 12) {
++            // Stock gain words are bipolar around half scale. Word 19 is the sweep.
++            for (u32 index = 16; index < 19; ++index)
++                set_parameter(gui_project, track, index, 0x40000000);
++            if (!change(track, slot, saved.word[slot] & ~extra_gain_mask))
++                stock<void()>(0x8d585ee8)();
++            return 0;
++        }
++        if (slot >= 0 && key == 13 && !menu(track)) {
++            change(track,slot,cycle(saved.word[slot]));
++            return 0;
++        }
++    }
++
++#ifdef M3_RESONATOR
++    return tr_click(track,key,controller);
++#else
++    return m3_stock_click(track,key,controller);
++#endif
++
++}
++int sept_setup_turn(u32 track,u32 index,u32 event) {
++    using namespace sept_ui;
++    if (index < 16 || index > 19 || !menu(track) || !plain()) return -1;
++    const int slot = index_of(active(), menu_pattern);
++    if (slot < 0 || !event) return 0;
++    return change(track,slot,edit(saved.word[slot], index-16, at<const i32>(event)[1]));
++}
++void sept_receive(u32 base,u32 id,i32 value) {
++    using namespace sept_ui;
++    if (id != private_message || !(u32(value)&0x80000000u)) {
++#ifdef M3_RESONATOR
++    tr_receive(base,id,value);
++#else
++    stock<void(u32,u32,i32)>(0x8d50eb8c)(base,id,value);
++#endif
++        return;
++    }
++    const u32 t = (u32(value) & 0x7fffffffu) >> setup_bits, settings = u32(value) & setup_mask;
++    if (t < tracks && valid_setup(settings)) audio[t] = settings;
++}
++u32 sept_stock_step(u32 project,u32 track,u32 position) {
++    return stock<u32(u32,u32,u32)>(0x8d5936c0)(project,track,position);
++}
++u32 sept_step(u32 project,u32 track,u32 position) {
++
++#ifdef M3_RESONATOR
++    const u32 result = tr_step(project,track,position);
++#else
++    const u32 result = sept_step_base(project,track,position);
++#endif
++
++    if (track < sept_ui::tracks) sept_ui::publish_track(sept_ui::active(),track);
++    return result;
++}
++u32 sept_project() {
++    using namespace sept_ui;
++
++#ifdef M3_RESONATOR
++    const u32 project = tr_project();
++#else
++    const u32 project = stock<u32()>(0x8d584210)();
++#endif
++
++    if (project && project == pending_project) saved = pending;
++    else for (u32 i = 0; i < slots; ++i) saved.word[i] = initial_settings;
++    pending_project = menu_pattern = 0;
++    for (u32 t = 0; t < tracks; ++t) sent[t] = false;
++    refresh();
++    return project;
++}
++void sept_new() { sept_ui::pending_project = 0;
++#ifdef M3_RESONATOR
++    tr_new();
++#else
++    m3_stock_new();
++#endif
++}
++void* sept_copy(void* dst, const void* src, u32 bytes) {
++    using namespace sept_ui;
++    const u32 to = reinterpret_cast<Address>(dst), from = reinterpret_cast<Address>(src);
++    if (bytes == pattern_bytes) {
++        const u32 project = active();
++        const int a = index_of(project, from), b = index_of(project, to);
++        const u32 setting = a >= 0 ? saved.word[a] : from == clipboard ? copied : initial_settings;
++        if (to == clipboard) copied = setting;
++        if (b >= 0) saved.word[b] = setting;
++    }
++
++#ifdef M3_RESONATOR
++    return tr_copy(dst,src,bytes);
++#else
++    return stock<void*(void*,const void*,u32)>(0x040201c4)(dst,src,bytes);
++#endif
++
++}
++// Companion callbacks execute on the GUI role. Restore is staged until stock
++// publishes the deserialized project buffer.
++extern "C" {
++unsigned sept_saved(unsigned) __asm__("sept_saved");
++void sept_loaded(unsigned, const opxy::u8*, unsigned) __asm__("sept_loaded");
++}
++unsigned sept_saved(unsigned i) { return i < sept_ui::slots ? sept_ui::saved.word[i] : 0; }
++void sept_loaded(unsigned project, const opxy::u8* bytes, unsigned width) {
++    sept_ui::pending_project = project;
++    for (unsigned i = 0; i < sept_ui::slots; ++i) {
++        unsigned word = 0;
++        if (!bytes || !width) word = sept_ui::initial_settings;
++        if (bytes && (width == 2 || width == 4))
++            for (unsigned j = 0; j < width; ++j)
++                word |= unsigned(bytes[i * width + j]) << (8 * j);
++
++        sept_ui::pending.word[i] = septet_eq::valid_setup(word) ? word : 0;
++    }
++}
+diff --git a/sdk/platform/opxy-1.2.1/synth_controls.cpp b/sdk/platform/opxy-1.2.1/synth_controls.cpp
+index 3546af7150320ab90449f0f406ed6301eba34687..90a33555b40f09a0be35fa1d0782a345ce11e5d3 100644
+--- a/sdk/platform/opxy-1.2.1/synth_controls.cpp
++++ b/sdk/platform/opxy-1.2.1/synth_controls.cpp
+@@ -431,7 +431,21 @@ u32 sdk_param_steps(u32 track, u32 index, u32* scale) {
+ // of the selected track through stock, which owns stepping, parameter locks
+ // and publication. Indices 0..3 come only from the engine page's unshifted
+ // encoders, so an owned synth's position edits the parameter it shows.
++#ifdef M3_RESONATOR
++extern "C" int m3_setup_turn(u32,u32,u32) __asm__("m3_setup_turn");
++#endif
++#ifdef SEPTET_PAGE
++extern "C" int sept_setup_turn(u32,u32,u32) __asm__("sept_setup_turn");
++#endif
+ u32 sdk_synth_turn(u32 project, u32 track, u32 index, u32 event) {
++#ifdef M3_RESONATOR
++    const int handled = m3_setup_turn(track,index,event);
++    if (handled >= 0) return static_cast<u32>(handled);
++#endif
++#ifdef SEPTET_PAGE
++    const int sept=sept_setup_turn(track,index,event);
++    if(sept>=0)return static_cast<u32>(sept);
++#endif
+     Track* t;
+     // The instrument controller maps Shift's engine-page row to slots 4..7.
+     // Reinterpret it as fine editing of the same visible position, including
+diff --git a/tooling/adapters.py b/tooling/adapters.py
+index 59149af352baa0b8d7aac49b6fcc1fe4594b7c33..d002c5ff1ebb87fd71b4239393022fa73afa62dd 100644
+--- a/tooling/adapters.py
++++ b/tooling/adapters.py
+@@ -1028,6 +1028,13 @@ namespace opxy { namespace binding { inline void snapshot_levels(DisplayInput&)
+ def generate_registration(directory, m, memory=STANDARD):
+     """A machine's stock record (and own screen) for the SDK's checked registration, in the
+     module memory layout `memory` (a synth with heap voices reserves them as it registers)."""
++    if m.id == 'm3probe':
++        require(m.kind == 'effect' and m.display == 'stock' and m.identity['effect'] == 11,
++                'M3 probe needs ID 11 from the isolated layout')
++        return expand('m3_probe.cpp.in', RELOCATED, Path(directory) / 'registration.cpp')
++    if m.id == "septet":
++        from .septet_support import filter_id
++        return expand("septet.cpp.in", dict(RELOCATED, SEPTET_FILTER=filter_id(m)), Path(directory) / "registration.cpp")
+     p, effect = m.prefix, m.kind == 'effect'
+     name = m.native_name.encode('ascii')
+     require(1 <= len(name) <= 15 and b'\0' not in name, 'Unsupported inline engine name')
+diff --git a/tooling/machines.py b/tooling/machines.py
+index f6dd326df8030350227e02d8bda49a5d214cd709..d7ada4e4e221760c7009fd2205744b4c087611ba 100644
+--- a/tooling/machines.py
++++ b/tooling/machines.py
+@@ -220,6 +220,8 @@ class Machine:
+     sdk: tuple = (1, 0)  # the SDK version machine.json declares, (major, minor)
+     title: str = None  # the builder's name, machine.json `title` (SDK 1.32); `name` where absent
+ 
++    filter_flags: tuple = ()  # Assigned after the filter integration allocates display pages.
++
+     @property
+     def sample_page(self):
+         """The stock page a sample engine forks. One drawing its own screen forks the
+diff --git a/tooling/native.py b/tooling/native.py
+index 05e008a41bd8375a4e80770b3c5fb02cf70ee4d5..b01e478094a62c2aafd09f87ae0bfd73bcf6bf6f 100644
+--- a/tooling/native.py
++++ b/tooling/native.py
+@@ -160,6 +160,16 @@ def hot_code_offered(machines, profile):
+             hot_code.SERVICE in collection_inputs(machines))
+ 
+ 
++def filter_defines(profile):
++    flags = ()
++    if 'm3_display_pages' in profile:
++        pages = profile['m3_display_pages']
++        flags += ('-DM3_RESONATOR', f"-DM3_SETUP_PAGE={pages['setup']}", f"-DM3_MAIN_PAGE={pages['main']}")
++    if 'septet_page' in profile:
++        flags += (f"-DSEPTET_PAGE={profile['septet_page']}",)
++    return flags
++
++
+ def sdk_unit_defines(profile, machines):
+     """The defines every SDK unit of a build compiles with (machines' own units take none of them): with
+     HOT_CODE_DEFINE last in a collection offering hot_code (hot_code_offered), so a kit's objects are built as the
+@@ -167,7 +177,7 @@ def sdk_unit_defines(profile, machines):
+     # The drum-kit controls' calls: in a collection with such a kit, or a site that declares them (site_features).
+     kit = 'kit_controls' in active_services(profile, service_users(machines)) or 'kit_controls' in site_features()
+     defines = (KIT_CONTROLS_DEFINE,) if kit else ()
+-    return (defines + sdk_defines(machines) + ((MASTER_SHARED_DEFINE,) if master_shared(machines) else ()) +
++    return (filter_defines(profile) + defines + sdk_defines(machines) + ((MASTER_SHARED_DEFINE,) if master_shared(machines) else ()) +
+             ((HOT_CODE_DEFINE,) if hot_code_offered(machines, profile) else ()))
+ 
+ 
+@@ -328,6 +338,41 @@ def subset(machines, chosen, chosen_extensions=None):
+                       collection_inputs(machines))
+ 
+ 
++def bundle_page_claims(machines, page_count):
++    """Read reservations from the bundle that owns each selected machine."""
++    pages = set()
++    for machine in machines:
++        source = machine.root.resolve()
++        for folder in (source, *source.parents):
++            manifest = folder / 'machine-bundle.json'
++            if not manifest.is_file():
++                continue
++            bundle = document(manifest)
++            if bundle.get('id') != machine.id or Path(bundle.get('machine', '')) != source.relative_to(folder):
++                continue
++            for claim in bundle.get('claims', ()):
++                if claim.startswith('page:'):
++                    page = claim[5:]
++                    require(page.isascii() and page.isdecimal() and len(page) <= len(str(page_count))
++                            and int(page) < page_count, 'Invalid display page claim in ' + machine.id + ': ' + claim)
++                    pages.add(int(page))
++            break
++    return pages
++
++
++def trine_display_pages(profile, machines, layout):
++    """Internal Trine screens, after assigning persistent machine identities."""
++    rules = profile['identities']
++    used = {identity['page'] for identity in FIXED_NUMBERS.values()}
++    used.update(identity['page'] for identity in (layout or {}).values())
++    used.update(machine.identity['page'] for machine in machines)
++    used.update(bundle_page_claims(machines, rules['pages']))
++    # Use the relocatable page range, excluding the SDK's last-page overlay.
++    free = [page for page in range(rules['pages'] - 2, rules['page_none'], -1) if page not in used]
++    require(len(free) >= 2, 'Trine needs two free display pages in this layout')
++    return dict(zip(('setup', 'main'), free[:2]))
++
++
+ def configuration(entries=None, layout=None, memory=STANDARD, late=False):
+     """The profile for the chosen memory (memory.memory_profile), the collection's machines
+     numbered by the layout (a Collection, carrying its extensions), and their link-time IDs.
+@@ -380,6 +425,41 @@ def configuration(entries=None, layout=None, memory=STANDARD, late=False):
+     # With it, a heap synth keeps its voices in module memory (voice_heap.on_heap), as the
+     # builder's larger-memory option links its units built for it (builder/core.mjs memoryKit).
+     profile = memory_profile(profile, memory)
++    if any(m.id in ('m3probe', 'septet') for m in machines):
++        enabled = active_services(profile, service_users(machines))
++        require(not enabled.intersection({'master_bus', 'device_identity', 'sample_studio_host'}),
++                'A selected service already uses the instrument filter receiver')
++    has_probe = any(machine.id == 'm3probe' for machine in machines)
++    if has_probe:
++        probe = next(m for m in machines if m.id == 'm3probe')
++        require(probe.identity['effect'] == 11, 'Trine needs filter ID 11')
++        profile['m3_display_pages'] = trine_display_pages(profile, machines, layout)
++        enabled = active_services(profile, service_users(machines))
++        require('master_filter' not in enabled,
++                'Trine and the selected master processor both use receiver message 128')
++        for hook in profile['patches']:
++            replacements = {'sdk_master_receive': 'm3_receive', 'sdk_master_project': 'm3_project',
++                            'sdk_project_new': 'm3_new', 'sdk_lock_step': 'm3_step'}
++            if hook.get('symbol') in replacements:
++                hook['symbol'] = replacements[hook['symbol']]
++                hook.pop('service', None)
++                hook.pop('symbols', None)
++        profile['patches'].extend([
++            dict(kind='hook', address='0x8d506c3e', file_offset='0x13de9a', length=4,
++                 before='ffe37ffd', symbol='m3probe_filter_init', call=True),
++            dict(kind='hook', address='0x8c0b2a6c', file_offset='0xe9ca8', length=8,
++                 before='00e80200e505866f', symbol='m3_setup_click', call=False),
++        ])
++        copies = ROOT / 'm3-copy-sites.json'
++        if copies.exists():
++            profile['patches'].extend(json.loads(copies.read_text()))
++        check_patch_boundaries(profile, len(profile['patches']))
++    if any(m.id == "septet" for m in machines):
++        from .septet_support import configure
++        configure(profile, machines, layout, has_probe)
++    for index, machine in enumerate(machines):
++        if machine.id in ('m3probe', 'septet'):
++            machines[index] = dataclasses.replace(machine, filter_flags=filter_defines(profile))
+     definitions = dict(DEFINITIONS)
+     if audio_telemetry.users(machines):
+         definitions.update(TELEMETRY_DEFINITIONS)
+@@ -552,7 +632,7 @@ def controls_defines(m):
+ def own_unit_defines(m):
+     """The defines machine `m`'s own units compile with, whatever else its build holds: a
+     player's Controls defines (controls_defines); a player's lifecycle options
+-    (adapters.player_lifecycle, SDK 1.38), theirs; none otherwise."""
++    (adapters.player_lifecycle, SDK 1.38) and the assigned pages for the instrument filters."""
+     lifecycle = tuple(PLAYER_LIFECYCLE_DEFINES[k] % len(shift_parameters(m.definition)) if k == 'saveShift'
+                       else PLAYER_LIFECYCLE_DEFINES[k] for k in player_lifecycle(m))
+     # A lifecycle player's step(State&) (SDK 1.42) runs once per sequencer step.
+@@ -569,7 +649,7 @@ def own_unit_defines(m):
+     # A room above the default (projectStateBytes, SDK 1.44): its adapter holds the service's buffers for it.
+     from .definitions import PROJECT_STATE_DEFAULT
+     room = (PROJECT_ROOM_DEFINE + str(player_project_bytes(m)),) if player_project_bytes(m) > PROJECT_STATE_DEFAULT else ()
+-    return controls_defines(m) + lifecycle + saved + loops + stored + after + room
++    return controls_defines(m) + lifecycle + saved + loops + stored + after + room + getattr(m, 'filter_flags', ())
+ 
+ 
+ def build_jobs():
+@@ -788,6 +868,8 @@ def plan(machines, profile=None):
+     services = active_services(profile or config(), service_users(machines))
+     units += sdk_plan(services, [h for h in UNIT_HEADERS.values() if includes_header(machines, h)],
+                       linked_extensions(machines), master_shared(machines))
++    if any(m.id == 'septet' for m in machines):
++        units.append(('sdk/septet_sum_hook.o', None, 'septet_sum_hook'))
+     names = [name for name, _m, _step in units]
+     require(len(names) == len(set(names)), 'Duplicate object name')
+     return units
+@@ -1298,6 +1380,10 @@ def link(directory, tools, profile, definitions, machines, selected, name='modul
+     # included) call into but this selection doesn't link, as the builder resolves them.
+     used = active_services(profile, service_users(chosen))
+     services = active_services(profile, service_users(machines))
++    for identity, prefix in (('m3probe', 'm3'), ('septet', 'sept')):
++        if any(m.id == identity for m in chosen):
++            aliases[prefix + '_step_base'] = ('sdk_lock_step' if 'drum_locks' in used else
++                                              'sdk_loop_step' if 'player_loops' in used else prefix + '_stock_step')
+     variants = selection_variants(services, used)
+     for service, fallbacks in service_fallbacks(services, master_shared(machines)).items():
+         if service not in used:
+@@ -1529,6 +1615,7 @@ def check_companion_room(machines, services):
+     if 'drum_locks' not in services:
+         return
+     need = COMPANION_FIXED_BYTES + COMPANION_MACHINE_BYTES * len(machines) + LOCKS_SECTION_MOST + COMPANION_PARTS_BYTES
++    need += 768 * sum(m.id in ('m3probe', 'septet') for m in machines)
+     require(need <= COMPANION_LIMIT,
+             f'{len(machines)} machines leave a project companion less room than its step locks can take: '
+             f'{need} bytes of the {COMPANION_LIMIT} it holds. Select fewer machines')
+@@ -2692,6 +2779,10 @@ def extend_catalog(catalog, profile, machines):
+     The insertion offsets are bound to the exact authenticated stock catalog.
+     """
+     listed = [m for m in machines if catalog_entry(m)]  # aux machines are not in tracks 1-8's list
++    probes = [m for m in listed if m.id == 'm3probe']
++    listed = [m for m in listed if m.id != 'm3probe']
++    septets = [m for m in listed if m.id == "septet"]
++    listed = [m for m in listed if m.id != "septet"]
+     groups = dict(engine_types=by_kind(listed, 'synth', 'drum', 'sample'), fx_types=by_kind(listed, 'effect'),
+                   seq_types=by_kind(listed, 'player'))
+     result, base = catalog, json.loads(catalog)
+@@ -2699,7 +2790,32 @@ def extend_catalog(catalog, profile, machines):
+         result = result[:at] + ''.join(catalog_entry(m) for m in groups[key]).encode('utf-8') + result[at:]
+     added = {key: [json.loads(catalog_entry(m).strip().lstrip(',')) for m in group] for key, group in groups.items()}
+     require(all(len(entry['default_params']) == 8 for group in added.values() for entry in group), 'Invalid catalog entry')
+-    require(json.loads(result) == dict(base, **{key: base[key] + added[key] for key in groups}),
++    from .adapters import catalog_defaults
++    if probes:
++        require(len(probes) == 1 and probes[0].kind == 'effect' and probes[0].identity['effect'] == 11,
++                'Invalid M3 probe identity')
++        probe = probes[0]
++        defaults = catalog_defaults(probe.definition)
++        rows = [dict(type='trine', id=probe.identity['effect'], default_params=defaults)]
++        occupied = [row['id'] for key in ('fx_types', 'filter_types') for row in json.loads(result)[key]]
++        require(all(row['id'] not in occupied for row in rows), 'M3 A/B ID already present in catalog')
++        start = result.index(b'[', result.index(b'"filter_types"'))
++        _, end = json.JSONDecoder().raw_decode(result[start:].decode('ascii'))
++        at = start + end - 1
++        result = result[:at] + b''.join(b', ' + json.dumps(row).encode('ascii') for row in rows) + result[at:]
++        added['filter_types'] = rows
++    if septets:
++        from .septet_support import filter_id
++        slot = filter_id(septets[0])
++        row = dict(type="septet", id=slot, default_params=catalog_defaults(septets[0].definition))
++        original = json.loads(result)
++        require(all(x["id"] != slot for k in ("fx_types","filter_types") for x in original[k]), f"Septet filter ID {slot} is occupied")
++        start = result.index(b"[", result.index(b'"filter_types"'))
++        _, end = json.JSONDecoder().raw_decode(result[start:].decode("ascii"))
++        at = start + end - 1
++        result = result[:at] + b", " + json.dumps(row).encode("ascii") + result[at:]
++        added.setdefault("filter_types", []).append(row)
++    require(json.loads(result) == dict(base, **{key: base[key] + entries for key, entries in added.items()}),
+             'Unexpected catalog modification')
+     return result
+ 
+@@ -2707,6 +2823,12 @@ def extend_catalog(catalog, profile, machines):
+ def prepare_assets(catalog, profile, machines):
+     require(sha(catalog) == profile['stock_catalog_sha256'], 'Stock catalog hash mismatch')
+     outputs = {'content/op1_factory.json': extend_catalog(catalog, profile, machines)}
++    for machine in machines:
++        if machine.id == 'septet':
++            outputs['content/display/septet.svg'] = Path(machine.source('septet.svg')).read_bytes()
++        if machine.id == 'm3probe':
++            for artwork in ('m3_main.svg', 'm3_setup.svg'):
++                outputs[f'content/display/{artwork}'] = Path(machine.source(artwork)).read_bytes()
+     owners = {}  # every file a machine or extension adds, by who adds it
+     for m in machines:
+         if m.display != 'stock':
+diff --git a/tooling/records.py b/tooling/records.py
+index b61397036c0ffe6493aad8ab0198e29a38c0b322..9d1d1a21a5237d38f2d7b3d4cd0dfee1586ce325 100644
+--- a/tooling/records.py
++++ b/tooling/records.py
+@@ -50,7 +50,8 @@ def startup_entries(m):
+     if kind == 'player':
+         return ('nullptr', p + '_screen_register', 'nullptr', 'nullptr', 'nullptr', 'nullptr', 'nullptr', 'nullptr')
+     if kind == 'effect':
+-        return (p + '_fx_register', p + '_screen_register' if own_screen else 'nullptr', p + '_ready', 'nullptr',
++        setup = {'m3probe': 'm3_setup_register', 'septet': 'sept_setup_register'}
++        return (p + '_fx_register', setup.get(m.id, p + '_screen_register' if own_screen else 'nullptr'), p + '_ready', 'nullptr',
+                 'nullptr', p + '_fx_id', p + '_fx_page_id' if own_screen else 'nullptr', 'nullptr')
+     if kind == 'sample':
+         return (p + '_register', p + '_screen_register' if own_screen else 'nullptr', p + '_ready', p + '_name_matches',
+diff --git a/tooling/septet_support.py b/tooling/septet_support.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..21e0d3d0a1f4ab3b90bd3692348a1fa7902ebb5d
+--- /dev/null
++++ b/tooling/septet_support.py
+@@ -0,0 +1,59 @@
++"""Compose Septet's filter registration and mixer service with the selected M3 machines."""
++import json
++from .formats import require
++
++def filter_id(machine):
++    # An rc1 layout with carrier 8 keeps its project-visible filter identity.
++    # For all other carriers use a filter-only row: 7 is below the stock
++    # setter bound and outside the SDK send-effect pool on OS 1.2.1.
++    return 8 if machine.identity['effect'] == 8 else 7
++
++
++def configure(profile, machines, layout, trine):
++    from .native import ROOT, FIXED_NUMBERS, active_services, bundle_page_claims, check_patch_boundaries, service_users
++    rules = profile['identities']
++    owners = [m for m in machines if m.id == 'septet']
++    require(len(owners) == 1, 'Expected one Septet machine')
++    slot = filter_id(owners[0])
++    require(slot == 8 or slot not in rules['effects'], 'Septet filter-only slot overlaps the SDK effect pool')
++    for machine in machines:
++        if machine.id == 'septet':
++            continue
++        require(machine.identity.get('effect') != slot, f'{machine.id} already occupies Septet filter {slot}')
++        for parent in (machine.root, *machine.root.parents):
++            manifest = parent / 'machine-bundle.json'
++            if manifest.is_file():
++                bundle = json.loads(manifest.read_bytes())
++                if bundle.get('id') == machine.id and parent / bundle.get('machine', '') == machine.root:
++                    require(f'filter:{slot}' not in bundle.get('claims', []),
++                            f'{machine.id} and Septet both require instrument filter {slot}')
++                    break
++    reserved = {v['page'] for v in [*FIXED_NUMBERS.values(), *(layout or {}).values()]}
++    reserved.update(m.identity['page'] for m in machines)
++    reserved.update(profile.get('m3_display_pages', {}).values())
++    reserved.update(bundle_page_claims(machines,rules['pages']))
++    free = [p for p in range(rules['pages']-2,rules['page_none'],-1) if p not in reserved]
++    require(free,'Septet needs one free display page')
++    profile['septet_page'] = free[0]
++    services = active_services(profile, service_users(machines))
++    require('master_filter' not in services,'Septet and the master processor both use receiver message 128')
++    if not trine:
++        profile['patches'].extend([
++            dict(kind='hook',address='0x8d506c3e',file_offset='0x13de9a',length=4,before='ffe37ffd',symbol='m3probe_filter_init',call=True),
++            dict(kind='hook',address='0x8c0b2a6c',file_offset='0xe9ca8',length=8,before='00e80200e505866f',symbol='m3_setup_click',call=False)])
++        copies = ROOT/'m3-copy-sites.json'
++        if copies.exists():
++            profile['patches'].extend(json.loads(copies.read_text()))
++    dispatch = {'m3probe_filter_init':'septet_filter_init','m3_setup_click':'sept_setup_click',
++                'sdk_master_receive':'sept_receive','m3_receive':'sept_receive',
++                'sdk_master_project':'sept_project','m3_project':'sept_project',
++                'sdk_project_new':'sept_new','m3_new':'sept_new','m3_step':'sept_step',
++                'sdk_lock_step':'sept_step','m3_copy':'sept_copy'}
++    if 'drum_sends' not in services:
++        dispatch['sdk_drum_send_gain_hook']='septet_sum_hook'
++    for patch in profile['patches']:
++        if patch.get('symbol') in dispatch:
++            patch['symbol']=dispatch[patch['symbol']]
++            patch.pop('service',None)
++            patch.pop('symbols', None)
++    check_patch_boundaries(profile,len(profile['patches']))
