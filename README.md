@@ -23,11 +23,15 @@ Wide sends all ringing through the sweep. Bypass sends 25% around it. Resonator 
 
 New projects start with Crossing Pulse and zero blend. Older saved Clean and Octave Doubler settings keep their sound and show five dim logos until you turn setup K1. The setup belongs to the track and pattern. Keep the project’s .xy and .oxy files together.
 
-## SDK 1.45 source candidate
+## SDK 1.46 source
 
-This branch pins [Open-XY 0.0.8.2](https://github.com/etcetc000/open-xy/tree/v0.0.8.2) at `a87ae166`. Trine and Septet use the same [instrument filter patch](integration/sdk-1.45/instrument-filters.patch). Apply it once for a combined checkout. Trine uses filter 11 and Septet uses filter 7 in the default layout. Each reserves 768 bytes in the project companion. The host checks cover the menu, display allocation, generated adapters and DSP. A native link, project copy and reopen, step locks, drum routing and on-device timing still need verification on this revision. The earlier archives and collection results refer to their original SDKs.
+**[Download the SDK 1.46 source ZIP](https://github.com/erhenius/OP-XY-TRINE/raw/refs/heads/main/release/Trine-SDK1.46.zip)** · [Open-XY v0.0.8.5](https://github.com/etcetc000/open-xy/tree/v0.0.8.5) · OP-XY OS 1.2.1
 
-**SDK 1.42 collection build.** The Open-XY 0.0.8 collection for OP-XY OS 1.2.1 includes Trine as `m3probe`. A fresh build reproduced the baseline firmware digest. For a standalone build, use this repository’s documented SDK requirements. [Collection build and verification](https://github.com/erhenius/OP-XY-Mic-Trigger/blob/c6eddfa88a5ca1095d13f3c20a773ff55aa68e36/docs/BUILDING.md#sdk-142-collection-build)
+The host checks passed. The Linux Blackfin development build matched a fresh rebuild. Hardware testing is pending. This package contains source code. Supply your own stock OS for the build.
+
+This branch pins [Open-XY 0.0.8.5](https://github.com/etcetc000/open-xy/tree/v0.0.8.5) at `2c4c7f42`. Trine and Septet use the same [instrument filter patch](integration/sdk-1.46/instrument-filters.patch). Apply it once for a combined checkout. Trine uses filter 11 and Septet uses filter 7 in the default layout. Each reserves 768 bytes in the project companion. The host checks cover the menu, display allocation, generated adapters and DSP. Project copy and reopen, step locks, drum routing and on-device timing still need verification on this revision. The earlier archives and collection results refer to their original SDKs.
+
+**Earlier SDK 1.42 collection.** The Open-XY 0.0.8 collection for OP-XY OS 1.2.1 includes Trine as `m3probe`. A fresh build reproduced the baseline firmware digest. For a standalone build, use this repository’s documented SDK requirements. [Collection build and verification](https://github.com/erhenius/OP-XY-Mic-Trigger/blob/c6eddfa88a5ca1095d13f3c20a773ff55aa68e36/docs/BUILDING.md#sdk-142-collection-build)
 
 ## Build firmware
 
@@ -38,8 +42,8 @@ You need Git, Python 3.11 or newer, the Open-XY Blackfin toolchain, and an exact
 To package this branch for TE Builder, generate and verify a separate source ZIP. The [earlier release](release/Trine-sdk-1.17-rc4.zip) uses SDK 1.17. The machine retains its original source version for project compatibility.
 
 ```sh
-python3 package_manager.py release/Trine-SDK1.45.zip
-python3 package_manager.py release/Trine-SDK1.45.zip --check
+python3 package_manager.py release/Trine-SDK1.46.zip
+python3 package_manager.py release/Trine-SDK1.46.zip --check
 ```
 
 ### Prepare the SDK
@@ -48,14 +52,14 @@ Run these commands from your Trine checkout on Apple silicon macOS. Use `py -3` 
 
 ```sh
 git clone https://github.com/etcetc000/open-xy.git ../open-xy-sdk
-git -C ../open-xy-sdk checkout --detach a87ae1662429d27744a6ec8d82a89a70ff5445ff
+git -C ../open-xy-sdk checkout --detach 2c4c7f426c7e9ca7e0c123f6551c1a3f0d4053ae
 python3 ../open-xy-sdk/sdk.py toolchain fetch
 ```
 
 For host verification, apply the patch to an unused checkout at the pinned revision. The build wrapper below creates a separate checkout and applies the patch itself.
 
 ```sh
-git -C ../open-xy-sdk apply "$PWD/integration/sdk-1.45/instrument-filters.patch"
+git -C ../open-xy-sdk apply "$PWD/integration/sdk-1.46/instrument-filters.patch"
 python3 verify.py ../open-xy-sdk
 python3 ../open-xy-sdk/sdk.py test --machine "$PWD/m3probe" --no-cpu
 ```
@@ -94,6 +98,6 @@ Sweep cutoff and resonance together across the range. Check the badge at both en
 Trine builds against the [Open-XY SDK][sdk]. The patch modifies SDK code covered by the upstream MIT notice in [LICENSE-OPEN-XY](LICENSE-OPEN-XY).
 
 [sdk]: https://github.com/etcetc000/open-xy
-[build]: https://github.com/etcetc000/open-xy/blob/a87ae1662429d27744a6ec8d82a89a70ff5445ff/docs/build.md#2-copy-the-os-from-your-op-xy
-[linux]: https://github.com/etcetc000/open-xy/blob/a87ae1662429d27744a6ec8d82a89a70ff5445ff/docs/build.md#on-linux
-[install]: https://github.com/etcetc000/open-xy/blob/a87ae1662429d27744a6ec8d82a89a70ff5445ff/docs/build.md#5-install
+[build]: https://github.com/etcetc000/open-xy/blob/2c4c7f426c7e9ca7e0c123f6551c1a3f0d4053ae/docs/build.md#2-copy-the-os-from-your-op-xy
+[linux]: https://github.com/etcetc000/open-xy/blob/2c4c7f426c7e9ca7e0c123f6551c1a3f0d4053ae/docs/build.md#on-linux
+[install]: https://github.com/etcetc000/open-xy/blob/2c4c7f426c7e9ca7e0c123f6551c1a3f0d4053ae/docs/build.md#5-install
